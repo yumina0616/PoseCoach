@@ -110,3 +110,7 @@ A→B→C는 contracts.py의 dataclass를 사용한다. 기존 명세와 각 필
 - DX-RT 공식 Python 예시: https://github.com/DEEPX-AI/dx_rt
 - 기존 교육판 모델 예제: https://dxs-edu.github.io/edu_dx-app-examples/dxs_2.0/14_Human_Pose_yolov8s_pose.html
 - 실제 키트 설치본의 DX-RT 3.3.0 및 DX-APP 코드가 우선이며 최신 upstream API/모델을 무작정 섞지 않는다.
+
+## Contributors
+- @justpastmarch
+- gpdls0411
