@@ -24,6 +24,23 @@ def angles(pose):
     return np.degrees([math.atan2(right[1]-left[1],right[0]-left[0]),
                        math.atan2(S[0]-H[0],H[1]-S[1])])
 
+# Head direction (2D estimate from nose and eyes, not an angle in degrees or gaze)
+HEAD_YAW_ON, HEAD_YAW_OFF = .25, .18
+HEAD_DOWN_ON, HEAD_DOWN_OFF = .15, .10
+HEAD_HOLD_SEC = 1.0
+
+def head_measure(pose):
+    if pose.keypoints is None:
+        return None
+    k = np.asarray(pose.keypoints)
+    p = k[[0,1,2,5,6]]
+    if not np.isfinite(p).all() or np.any(p[:,2] < CFG.keypoint_confidence):
+        return None
+    eyes = np.linalg.norm(k[1,:2]-k[2,:2]); width = abs(k[5,0]-k[6,0])
+    if eyes < 6 or width < 8:
+        return None
+    return np.array([(k[0,0]-k[[1,2],0].mean())/eyes, (k[[5,6],1].mean()-k[0,1])/width])
+
 class Analyzer:
     def __init__(self):
         self.reset()
@@ -42,18 +59,27 @@ class Analyzer:
         self.await_recovery={}
         self.recovery_start=None
         self.stable_start=None
+        self.head_samples=[]
+        self.head_base=None
+        self.head_state="front"
+        self.head_cand=None
+        self.head_since=None
 
     def calibrate(self, pose):
         a=angles(pose); t=pose.timestamp_sec
         if a is None or (self.cal_last is not None and t-self.cal_last>CFG.max_observation_gap_sec):
-            self.samples=[]; self.cal_start=None
+            self.samples=[]; self.cal_start=None; self.head_samples=[]
         self.cal_last=t
         if a is None:
             return False
         if self.cal_start is None: self.cal_start=t
         self.samples.append(a)
+        h=head_measure(pose)
+        if h is not None: self.head_samples.append(h)
         if t-self.cal_start >= CFG.calibration_duration_sec-1e-8:
             self.baseline=np.median(self.samples,axis=0)
+            if len(self.head_samples)*2>=len(self.samples):
+                self.head_base=np.median(self.head_samples,axis=0)
             return True
         return False
 
@@ -62,6 +88,29 @@ class Analyzer:
         e.end_sec=max(e.start_sec,t)
         e.end_reason=reason
         return e
+
+    def _head(self, pose, t):
+        h = head_measure(pose)
+        if h is None or self.head_base is None:
+            self.head_state = "front"; self.head_cand = None
+            return {"direction": "unknown", "yaw": None, "down": None}
+        yaw = float(h[0]-self.head_base[0])
+        down = float(1-h[1]/self.head_base[1]) if self.head_base[1] > 0 else 0.0
+        s = self.head_state
+        if down >= (HEAD_DOWN_OFF if s == "down" else HEAD_DOWN_ON):
+            raw = "down"
+        elif abs(yaw) >= (HEAD_YAW_OFF if s.startswith("image") else HEAD_YAW_ON):
+            raw = "image_right" if yaw > 0 else "image_left"
+        else:
+            raw = "front"
+        if raw == "front" or raw == s:
+            self.head_state = raw; self.head_cand = None
+        else:
+            if self.head_cand != raw:
+                self.head_cand = raw; self.head_since = t
+            if t-self.head_since >= HEAD_HOLD_SEC-1e-8:
+                self.head_state = raw; self.head_cand = None
+        return {"direction": self.head_state, "yaw": round(yaw,3), "down": round(down,3)}
 
     def update(self, pose, t):
         a=angles(pose); ended=[]; started=[]; recovered=[]
@@ -75,6 +124,7 @@ class Analyzer:
                 ended.append(self._finish(k, prev_t if prev_t is not None else t, "observation_lost"))
             self.pending={k:None for k in self.pending}
             self.await_recovery.clear(); self.recovery_start=None; self.stable_start=None
+            self.head_state="front"; self.head_cand=None
         self.last_t=t; self.last_valid=valid
         if not valid:
             return AnalysisResult(t,False,"OBSERVATION_LOST",events_ended=ended,
@@ -104,16 +154,21 @@ class Analyzer:
                     self.await_recovery.clear(); self.recovery_start=None
         else:
             self.stable_start=None; self.recovery_start=None
-            if self.active: self.await_recovery.clear()
+            # only a recurrence of the same type cancels a pending recovery
+            for k in self.active:
+                self.await_recovery={i:e for i,e in self.await_recovery.items() if e.type!=k}
+        head=self._head(pose,t)
         state="CORRECTION" if self.active else "PENDING" if any(v is not None for v in self.pending.values()) else "NORMAL"
         if self.active:
             msg="Balance shoulders and straighten torso." if len(self.active)==2 else (
                 "Balance your shoulders." if "shoulder" in self.active else "Return torso toward neutral.")
         elif recovered: msg="Nice recovery!"
         elif state=="PENDING": msg="Keep your posture steady."
+        elif head["direction"]=="down": msg="Lift your head."
+        elif head["direction"].startswith("image"): msg="Face the audience."
         else: msg="Within your calibrated range."
         return AnalysisResult(t,True,state,ds,dt,list(self.active.values()),started,ended,recovered,
-                              {"stable_sec":0.0 if self.stable_start is None else t-self.stable_start},msg)
+                              {"stable_sec":0.0 if self.stable_start is None else t-self.stable_start,"head":head},msg)
 
     def finalize(self,t):
         for k in list(self.active):
