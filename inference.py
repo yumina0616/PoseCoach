@@ -14,36 +14,111 @@ def letterbox(frame,size=640):
     canvas=np.full((size,size,3),114,np.uint8)
     canvas[top:top+nh,left:left+nw]=resized
     rgb=cv2.cvtColor(canvas,cv2.COLOR_BGR2RGB)
-    return np.ascontiguousarray(rgb[None]),(nw/w,nh/h),(left,top)
+    return np.ascontiguousarray(rgb[None]),(ratio,ratio),(left,top)
 
 class DXSource:
+
     def __init__(self,model_path=None,camera=0):
         import cv2
+        import os
+        from pathlib import Path
         from dx_engine import InferenceEngine
+        from latest_camera import LatestCamera
+
         self.cv2=cv2
-        self.model_path=model_path or CFG.model_path
+        self.model_path=Path(model_path or CFG.model_path)
+
         self.engine=InferenceEngine(str(self.model_path))
-        self.cap=cv2.VideoCapture(camera)
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH,CFG.camera_width)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT,CFG.camera_height)
+
+        self.cap=cv2.VideoCapture(camera,cv2.CAP_V4L2)
+
+        self.cap.set(
+            cv2.CAP_PROP_FOURCC,
+            cv2.VideoWriter_fourcc(*"MJPG")
+        )
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH,1280)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT,720)
+        self.cap.set(cv2.CAP_PROP_FPS,30)
+
         if not self.cap.isOpened():
             self.cap.release()
-            raise RuntimeError("camera open failed")
+            raise RuntimeError("Camera open failed")
+
         self.seq=0
 
+        # 0: synchronous / 1: asynchronous camera capture
+        self.async_capture=(
+            os.environ.get("POSE_ASYNC_CAPTURE","0")=="1"
+        )
+
+        self.camera_thread=(
+            LatestCamera(self.cap)
+            if self.async_capture else None
+        )
+
+        mode="ASYNC CAMERA" if self.async_capture else "SYNC CAMERA"
+        print("Capture mode:",mode)
+
     def read(self):
-        ok,frame=self.cap.read()
-        if not ok: raise RuntimeError("camera read failed")
-        timestamp=time.monotonic()
+        capture_start=time.monotonic()
+
+        if self.camera_thread is not None:
+            frame,timestamp=self.camera_thread.read()
+
+        else:
+            ok,frame=self.cap.read()
+            timestamp=time.monotonic()
+
+            if not ok:
+                raise RuntimeError("Camera read failed")
+
+        prep_start=time.monotonic()
+
         inp,scale,pad=letterbox(frame,CFG.input_size)
+
         start=time.monotonic()
+
         outputs=self.engine.run([inp.reshape(-1)])
+
         ms=(time.monotonic()-start)*1000
+
+        self.last_timing={
+            "capture_ms":(prep_start-capture_start)*1000,
+            "preprocess_ms":(start-prep_start)*1000,
+            "inference_ms":ms
+        }
+
         self.seq+=1
-        return InferenceResult(self.seq,timestamp,frame,[np.asarray(o) for o in outputs],
-            self.model_path.name,frame.shape[:2],(CFG.input_size,CFG.input_size),scale,pad,ms)
+
+        return InferenceResult(
+            self.seq,
+            timestamp,
+            frame,
+            [np.asarray(o) for o in outputs],
+            self.model_path.name,
+            frame.shape[:2],
+            (CFG.input_size,CFG.input_size),
+            scale,
+            pad,
+            ms
+        )
+
+    def capture_stats(self):
+        if self.camera_thread is not None:
+            return self.camera_thread.stats()
+
+        return {
+            "captured":self.seq,
+            "consumed":self.seq,
+            "skipped":0
+        }
+
     def close(self):
-        self.cap.release()
+        if self.camera_thread is not None:
+            self.camera_thread.close()
+        else:
+            self.cap.release()
+
 
 def mock_pose(timestamp,relative_sec,frame_id=0,with_frame=False):
     """Synthetic original-pixel joints; NOT NPU output."""
